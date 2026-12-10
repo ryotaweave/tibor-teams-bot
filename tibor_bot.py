@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import time
 import datetime as dt
 from decimal import Decimal
 from urllib.parse import urljoin
@@ -69,9 +70,35 @@ def log(msg: str) -> None:
     print(f"[tibor-bot] {msg}", flush=True)
 
 
+def fetch(url: str, timeout: int = 30, method: str = "get"):
+    """GET/HEAD with retries on transient failures.
+
+    The JBA site intermittently answers 5xx or times out (a 504 on the rate page
+    failed a run on 2026-12-10). Those blips are not worth failing a run and
+    emailing over, so retry a few times with backoff. A 4xx is NOT retried — it
+    means the page really is not there, which is a real breakage worth seeing.
+    """
+    last = None
+    for attempt in range(4):
+        if attempt:
+            time.sleep(2 ** attempt)        # 2s, 4s, 8s
+        try:
+            r = requests.request(method, url, headers=UA, timeout=timeout,
+                                 allow_redirects=True)
+            if r.status_code >= 500:
+                last = requests.HTTPError(f"{r.status_code} from {url}", response=r)
+                log(f"  transient {r.status_code} from {url}; retrying")
+                continue
+            return r
+        except requests.RequestException as e:
+            last = e
+            log(f"  network error on {url} ({e.__class__.__name__}); retrying")
+    raise last
+
+
 def find_pdf_url() -> str:
     """Scrape the rate page for the current Japanese Yen TIBOR PDF link."""
-    r = requests.get(RATE_PAGE, headers=UA, timeout=30)
+    r = fetch(RATE_PAGE, timeout=30)
     r.raise_for_status()
     r.encoding = r.apparent_encoding or "utf-8"
     m = PDF_LINK_RE.search(r.text) or PDF_URL_RE.search(r.text)
@@ -88,8 +115,9 @@ def probe_pdf_url(day: dt.date):
     for url in (f"{BASE}/JAPANESEYENTIBOR{day:%y%m%d}.pdf",
                 f"{BASE}/rate/pdf/JAPANESEYENTIBOR{day:%y%m%d}.pdf"):
         try:
-            if requests.head(url, headers=UA, timeout=20,
-                             allow_redirects=True).status_code == 200:
+            # Via fetch() so a transient 5xx isn't mistaken for "not published",
+            # which would silently skip the month-boundary back-fill.
+            if fetch(url, timeout=20, method="head").status_code == 200:
                 return url
         except requests.RequestException:
             pass
@@ -116,7 +144,7 @@ def previous_month_pdf_url(ref: dt.date):
 
 def download_pdf(url: str, dest: str) -> str:
     log(f"downloading {url}")
-    r = requests.get(url, headers=UA, timeout=60)
+    r = fetch(url, timeout=60)
     r.raise_for_status()
     with open(dest, "wb") as f:
         f.write(r.content)
